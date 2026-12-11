@@ -1,6 +1,182 @@
-SET default_transaction_read_only = on;
-SET statement_timeout = '120s';
-SET lock_timeout = '2s';
-SELECT statement_timestamp() AS collected_at,current_database() AS connected_database,r.* FROM (
-SELECT '02_configuration' AS chapter, 'Parameters' AS section, x.object_name, x.metric, x.actual_value, x.status, 'Review non-default settings and pending restarts; do not change without approval.' AS recommendation FROM (SELECT name, 'configuration', jsonb_build_object('value',setting,'unit',unit,'source',source,'default',boot_val,'description',short_desc)::text, CASE WHEN pending_restart THEN 'REVIEW' ELSE 'INFO' END FROM pg_settings) AS x(object_name,metric,actual_value,status)
-) r ORDER BY chapter,section,object_name,metric;
+PostgreSQL on GCP – Complete Database Discovery SQL Handbook
+As part of your new project, your first responsibility is to understand the entire PostgreSQL database landscape before making recommendations on performance, archival, retention, storage optimization or capacity planning.
+
+We will build a comprehensive PostgreSQL Database Discovery and Assessment SQL Repository, similar to the collection of DBA scripts you would maintain in an Oracle production environment.
+
+The objective is to collect as much information as possible using SQL commands, without making any production database changes.
+
+Target environment: GCP Cloud SQL for PostgreSQL, PostgreSQL 14–18. Most queries also apply to AlloyDB and self-managed PostgreSQL.
+1. Complete discovery coverage
+ID	Discovery category	Information collected
+01	Instance discovery	Version, uptime, hostname where available, port
+02	Database inventory	Databases, owners, encoding, sizes
+03	Configuration	Parameters, defaults, pending restarts
+04	GCP configuration	Cloud SQL flags and managed-service indicators
+05	Schema inventory	Schemas, owners, sizes, object counts
+06	Tablespaces	Tablespace locations and sizes
+07	Table inventory	Tables, rows, sizes, persistence
+08	Column inventory	Data types, defaults, nullable columns
+09	Index inventory	Index types, sizes, usage and validity
+10	Constraints	Primary, foreign, unique and check constraints
+11	Partitioning	Partition keys, bounds, sizes
+12	Views	Views and materialized views
+13	Database objects	Functions, procedures, sequences, triggers
+14	Extensions	Installed and available extensions
+15	Security	Users, roles, memberships and privileges
+16	Connections	Active, idle and application sessions
+17	Transactions	Long-running transactions and throughput
+18	Locking	Locks, blocking sessions and deadlocks
+19	SQL performance	Top SQL, execution time and resource usage
+20	Wait events	Current database waits
+21	Memory	Shared buffers, work memory, cache settings
+22	I/O	Reads, writes, temporary files
+23	WAL	WAL generation and retention
+24	Checkpoints	Scheduled and requested checkpoints
+25	Replication	Physical and logical replication
+26	Vacuum	Dead tuples, vacuum activity, freeze age
+27	Statistics	Optimizer statistics and table modifications
+28	Storage	Database, table, index and TOAST sizes
+29	Archival	Historical data and retention candidates
+30	Capacity	Growth, storage trends and forecasts
+31	Backup and recovery	SQL-visible recovery information
+32	Scheduled jobs	pg_cron and database-level scheduling
+33	Foreign data	Foreign servers and foreign tables
+34	Dependencies	Object and foreign key dependencies
+35	GCP limitations	Information requiring Cloud Monitoring or APIs
+
+2. Understand PostgreSQL's discovery scope
+Unlike Oracle, PostgreSQL has both cluster-wide and database-specific system catalogs.
+
+
+
+Execute once per instance	Execute in every database
+pg_database	pg_tables
+pg_roles	pg_class
+pg_settings	pg_namespace
+pg_stat_activity	pg_stat_user_tables
+pg_stat_database	pg_stat_user_indexes
+pg_stat_replication	pg_extension
+pg_replication_slots	pg_constraint
+pg_stat_wal	pg_proc
+pg_tablespace	information_schema.columns
+
+This is particularly important for your archival project. Querying the postgres database alone will not discover all application tables across the instance.
+
+
+
+3. Instance-level discovery SQL commands
+3.1 PostgreSQL version
+SELECT version();
+
+
+SHOW server_version;
+SHOW server_version_num;
+
+
+Oracle equivalent: V$VERSION.
+3.2 Instance identity and startup information
+SELECT
+    current_database() AS database_name,
+    current_user AS current_user,
+    session_user AS login_user,
+    inet_server_addr() AS server_ip,
+    inet_server_port() AS server_port,
+    pg_postmaster_start_time() AS startup_time,
+    now() - pg_postmaster_start_time() AS uptime,
+    pg_is_in_recovery() AS is_standby,
+    current_setting('cluster_name') AS cluster_name,
+    current_setting('TimeZone') AS timezone;
+
+
+3.3 Database server time and timezone
+SELECT
+    now() AS database_time,
+    clock_timestamp() AS current_time,
+    current_setting('TimeZone') AS timezone,
+    current_setting('log_timezone') AS log_timezone;
+
+
+3.4 PostgreSQL installation and configuration paths
+SELECT name, setting
+FROM pg_settings
+WHERE name IN (
+    'data_directory',
+    'config_file',
+    'hba_file',
+    'ident_file',
+    'external_pid_file',
+    'unix_socket_directories',
+    'log_directory'
+)
+ORDER BY name;
+
+
+Cloud SQL may restrict access to some of these values. Even if a path is visible, it does not mean you can access the underlying filesystem.
+3.5 PostgreSQL physical architecture settings
+SELECT name, setting, unit
+FROM pg_settings
+WHERE name IN (
+    'block_size',
+    'segment_size',
+    'wal_block_size',
+    'wal_segment_size',
+    'data_checksums',
+    'integer_datetimes',
+    'max_identifier_length',
+    'max_index_keys'
+)
+ORDER BY name;
+
+
+3.6 Background process inventory
+SELECT
+    backend_type,
+    COUNT(*) AS process_count
+FROM pg_stat_activity
+GROUP BY backend_type
+ORDER BY process_count DESC;
+
+
+SELECT
+    pid,
+    backend_type,
+    datname,
+    usename,
+    application_name,
+    backend_start,
+    state,
+    wait_event_type,
+    wait_event
+FROM pg_stat_activity
+ORDER BY backend_type, pid;
+
+
+3.7 Identify GCP-specific database parameters
+SELECT
+    name,
+    setting,
+    unit,
+    source,
+    context,
+    pending_restart
+FROM pg_settings
+WHERE name LIKE 'cloudsql.%'
+   OR name LIKE 'alloydb.%'
+ORDER BY name;
+
+
+3.8 Identify managed-service roles
+SELECT
+    rolname,
+    rolcanlogin,
+    rolsuper,
+    rolcreatedb,
+    rolcreaterole,
+    rolreplication
+FROM pg_roles
+WHERE rolname LIKE 'cloudsql%'
+   OR rolname LIKE 'alloydb%'
+ORDER BY rolname;
+
+
+These parameters and roles can provide clues about the deployment platform, but they are not definitive proof of the GCP service type.
