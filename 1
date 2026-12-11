@@ -1,455 +1,200 @@
-19. SQL performance discovery
-The following queries require pg_stat_statements to be installed, loaded and accessible.
-19.1 Check extension configuration
-SELECT extname, extversion
-FROM pg_extension
-WHERE extname = 'pg_stat_statements';
-
-
-SHOW shared_preload_libraries;
-
-
-SELECT name, setting
-FROM pg_settings
-WHERE name LIKE 'pg_stat_statements.%';
-
-
-19.2 Complete SQL performance statistics
-SELECT
-    queryid,
-    calls,
-    total_exec_time,
-    mean_exec_time,
-    min_exec_time,
-    max_exec_time,
-    stddev_exec_time,
-    rows,
-    shared_blks_hit,
-    shared_blks_read,
-    shared_blks_dirtied,
-    shared_blks_written,
-    temp_blks_read,
-    temp_blks_written,
-    wal_records,
-    wal_fpi,
-    wal_bytes,
-    LEFT(query, 500) AS sql_text
-FROM pg_stat_statements
-WHERE dbid = (
-    SELECT oid
-    FROM pg_database
-    WHERE datname = current_database()
-)
-ORDER BY total_exec_time DESC
-LIMIT 100;
-
-
-If the extension is installed in a different schema, qualify the view with that schema.
-19.3 Top SQL by total execution time
-SELECT
-    queryid,
-    calls,
-    ROUND(total_exec_time::numeric / 1000, 2)
-        AS total_seconds,
-    ROUND(mean_exec_time::numeric, 2)
-        AS avg_ms,
-    LEFT(query, 300) AS sql_text
-FROM pg_stat_statements
-ORDER BY total_exec_time DESC
-LIMIT 20;
-
-
-19.4 Top SQL by average execution time
-SELECT
-    queryid,
-    calls,
-    ROUND(mean_exec_time::numeric, 2)
-        AS avg_ms,
-    ROUND(max_exec_time::numeric, 2)
-        AS max_ms,
-    LEFT(query, 300) AS sql_text
-FROM pg_stat_statements
-WHERE calls >= 10
-ORDER BY mean_exec_time DESC
-LIMIT 20;
-
-
-19.5 Top SQL by execution frequency
-SELECT
-    queryid,
-    calls,
-    total_exec_time,
-    mean_exec_time,
-    LEFT(query, 300) AS sql_text
-FROM pg_stat_statements
-ORDER BY calls DESC
-LIMIT 20;
-
-
-19.6 Top SQL by block reads
-SELECT
-    queryid,
-    calls,
-    shared_blks_read,
-    shared_blks_hit,
-    ROUND(
-        shared_blks_read *
-        current_setting('block_size')::numeric /
-        1024^3, 2
-    ) AS blocks_read_gib,
-    LEFT(query, 300) AS sql_text
-FROM pg_stat_statements
-ORDER BY shared_blks_read DESC
-LIMIT 20;
-
-
-19.7 Top SQL by temporary writes
-SELECT
-    queryid,
-    calls,
-    temp_blks_read,
-    temp_blks_written,
-    pg_size_pretty(
-        temp_blks_written *
-        current_setting('block_size')::bigint
-    ) AS temp_written,
-    LEFT(query, 300) AS sql_text
-FROM pg_stat_statements
-WHERE temp_blks_written > 0
-ORDER BY temp_blks_written DESC
-LIMIT 20;
-
-
-19.8 Top SQL generating WAL
-SELECT
-    queryid,
-    calls,
-    wal_records,
-    wal_fpi,
-    pg_size_pretty(wal_bytes) AS wal_generated,
-    LEFT(query, 300) AS sql_text
-FROM pg_stat_statements
-WHERE wal_bytes > 0
-ORDER BY wal_bytes DESC
-LIMIT 20;
-
-
-19.9 SQL statistics reset information
-SELECT *
-FROM pg_stat_statements_info;
-
-
-19.10 SQL execution plan
-EXPLAIN (VERBOSE, COSTS, SETTINGS)
-SELECT *
-FROM public.orders
-WHERE order_id = 100;
-
-
-For approved testing:
-EXPLAIN (ANALYZE, BUFFERS, SETTINGS)
-SELECT *
-FROM public.orders
-WHERE order_id = 100;
-
-
-Important: EXPLAIN ANALYZE actually executes the statement. Do not use it indiscriminately against expensive production queries or DML statements.
-20. Table and index I/O discovery
-20.1 Table I/O statistics
+25. Archival and retention discovery
+This section is particularly important for your new project responsibilities.
+25.1 Find all potential archival tables
 SELECT
     schemaname,
     relname,
-    heap_blks_read,
-    heap_blks_hit,
-    idx_blks_read,
-    idx_blks_hit,
-    toast_blks_read,
-    toast_blks_hit,
-    tidx_blks_read,
-    tidx_blks_hit
-FROM pg_statio_user_tables
-ORDER BY heap_blks_read DESC;
-
-
-20.2 Index I/O statistics
-SELECT
-    schemaname,
-    relname,
-    indexrelname,
-    idx_blks_read,
-    idx_blks_hit,
-    ROUND(
-        100.0 * idx_blks_hit /
-        NULLIF(idx_blks_hit + idx_blks_read, 0),
-        2
-    ) AS index_cache_hit_pct
-FROM pg_statio_user_indexes
-ORDER BY idx_blks_read DESC;
-
-
-20.3 Sequential scan statistics
-SELECT
-    schemaname,
-    relname,
-    seq_scan,
-    seq_tup_read,
-    idx_scan,
-    idx_tup_fetch,
     n_live_tup,
+    n_dead_tup,
     pg_size_pretty(
         pg_total_relation_size(relid)
     ) AS total_size
 FROM pg_stat_user_tables
-ORDER BY seq_tup_read DESC
-LIMIT 50;
+WHERE relname ~*
+    '(history|archive|audit|log|event|staging|transaction)'
+ORDER BY pg_total_relation_size(relid) DESC;
 
 
-20.4 PostgreSQL 16 and later I/O statistics
-SELECT *
-FROM pg_stat_io;
-
-
-This provides detailed I/O statistics categorized by backend type, object and context. Columns differ between PostgreSQL releases.
-20.5 Shared memory allocations
+25.2 Find date and timestamp columns
 SELECT
-    name,
-    size,
-    allocated_size,
-    pg_size_pretty(allocated_size)
-        AS allocated_memory
-FROM pg_shmem_allocations
-ORDER BY allocated_size DESC;
-
-
-20.6 Current backend memory contexts
-SELECT
-    name,
-    ident,
-    parent,
-    level,
-    total_bytes,
-    free_bytes,
-    used_bytes
-FROM pg_backend_memory_contexts
-ORDER BY total_bytes DESC;
-
-
-This reports memory contexts for your current backend, not the entire database instance.
-21. WAL and checkpoint discovery
-21.1 WAL configuration
-SELECT name, setting, unit
-FROM pg_settings
-WHERE name IN (
-    'wal_level',
-    'wal_buffers',
-    'wal_segment_size',
-    'wal_compression',
-    'wal_keep_size',
-    'max_wal_size',
-    'min_wal_size',
-    'max_slot_wal_keep_size',
-    'archive_mode',
-    'archive_timeout',
-    'synchronous_commit',
-    'track_wal_io_timing'
+    table_schema,
+    table_name,
+    column_name,
+    data_type
+FROM information_schema.columns
+WHERE data_type IN (
+    'date',
+    'timestamp without time zone',
+    'timestamp with time zone'
 )
-ORDER BY name;
+AND table_schema NOT IN (
+    'pg_catalog',
+    'information_schema'
+)
+ORDER BY 1, 2, 3;
 
 
-21.2 WAL generation statistics
+25.3 Find potential retention columns by table size
 SELECT
-    wal_records,
-    wal_fpi,
-    wal_bytes,
-    pg_size_pretty(wal_bytes)
-        AS wal_generated,
-    wal_buffers_full,
-    stats_reset
-FROM pg_stat_wal;
-
-
-21.3 Current WAL position
-Execute on the primary:
-SELECT
-    pg_current_wal_lsn() AS current_lsn,
-    pg_current_wal_insert_lsn() AS insert_lsn,
-    pg_current_wal_flush_lsn() AS flush_lsn;
-
-
-21.4 WAL directory utilization
-Where authorized:
-SELECT
-    COUNT(*) AS wal_files,
-    pg_size_pretty(SUM(size))
-        AS wal_directory_size
-FROM pg_ls_waldir();
-
-
-This function may be restricted on GCP.
-21.5 Archive statistics
-SELECT *
-FROM pg_stat_archiver;
-
-
-Cloud SQL may manage WAL archiving through provider mechanisms that are not fully reflected in this view.
-21.6 Background writer statistics
-SELECT *
-FROM pg_stat_bgwriter;
-
-
-21.7 Checkpoint statistics
-PostgreSQL 14–16:
-SELECT
-    checkpoints_timed,
-    checkpoints_req,
-    checkpoint_write_time,
-    checkpoint_sync_time,
-    buffers_checkpoint,
-    buffers_clean,
-    buffers_backend,
-    stats_reset
-FROM pg_stat_bgwriter;
-
-
-PostgreSQL 17 and later:
-SELECT *
-FROM pg_stat_checkpointer;
-
-
-Frequent requested checkpoints, high checkpoint write times and WAL generation spikes should be correlated with storage performance and workload changes.
-22. Replication and high availability discovery
-22.1 Primary or standby identification
-SELECT
-    current_database(),
-    pg_is_in_recovery() AS is_standby;
-
-
-22.2 Physical replication status
-Execute on the primary:
-SELECT
-    pid,
-    application_name,
-    client_addr,
-    state,
-    sync_state,
-    sent_lsn,
-    write_lsn,
-    flush_lsn,
-    replay_lsn,
-    write_lag,
-    flush_lag,
-    replay_lag,
-    reply_time
-FROM pg_stat_replication;
-
-
-22.3 Replication lag in bytes
-Execute on the primary:
-SELECT
-    application_name,
-    state,
-    sync_state,
+    c.table_schema,
+    c.table_name,
+    c.column_name,
+    c.data_type,
+    t.n_live_tup,
     pg_size_pretty(
-        pg_wal_lsn_diff(
-            pg_current_wal_lsn(),
-            replay_lsn
-        )
-    ) AS replay_lag_bytes
-FROM pg_stat_replication;
+        pg_total_relation_size(t.relid)
+    ) AS table_size
+FROM information_schema.columns c
+JOIN pg_stat_user_tables t
+    ON t.schemaname = c.table_schema
+   AND t.relname = c.table_name
+WHERE c.data_type IN (
+    'date',
+    'timestamp without time zone',
+    'timestamp with time zone'
+)
+ORDER BY pg_total_relation_size(t.relid) DESC;
 
 
-22.4 Standby receive and replay status
-Execute on a standby:
+25.4 Identify oldest and newest records
+Replace the example table and column with the actual names.
 SELECT
-    pg_last_wal_receive_lsn(),
-    pg_last_wal_replay_lsn(),
-    pg_last_xact_replay_timestamp(),
-    now() - pg_last_xact_replay_timestamp()
-        AS time_since_last_replayed_transaction;
+    MIN(created_date) AS oldest_record,
+    MAX(created_date) AS newest_record
+FROM public.transaction_history;
 
 
-Time since the last replayed transaction is not a reliable replication lag measurement when the primary is idle.
-22.5 WAL receiver information
+25.5 Year-wise data distribution
 SELECT
-    pid,
-    status,
-    receive_start_lsn,
-    written_lsn,
-    flushed_lsn,
-    received_tli,
-    last_msg_send_time,
-    last_msg_receipt_time,
-    latest_end_lsn,
-    slot_name,
-    sender_host,
-    sender_port
-FROM pg_stat_wal_receiver;
+    date_trunc('year', created_date) AS year,
+    COUNT(*) AS total_records
+FROM public.transaction_history
+GROUP BY 1
+ORDER BY 1;
 
 
-22.6 Replication slot inventory
+25.6 Month-wise data distribution
 SELECT
-    slot_name,
-    plugin,
-    slot_type,
-    database,
-    active,
-    active_pid,
-    xmin,
-    catalog_xmin,
-    restart_lsn,
-    confirmed_flush_lsn,
-    wal_status,
-    safe_wal_size
-FROM pg_replication_slots;
+    date_trunc('month', created_date) AS month,
+    COUNT(*) AS total_records
+FROM public.transaction_history
+GROUP BY 1
+ORDER BY 1;
 
 
-22.7 WAL retained by replication slots
-Execute on the primary:
+25.7 Records eligible for retention review
 SELECT
-    slot_name,
-    slot_type,
-    active,
-    restart_lsn,
-    pg_size_pretty(
-        pg_wal_lsn_diff(
-            pg_current_wal_lsn(),
-            restart_lsn
-        )
-    ) AS retained_wal_estimate
-FROM pg_replication_slots
-ORDER BY pg_wal_lsn_diff(
-    pg_current_wal_lsn(),
-    restart_lsn
-) DESC NULLS LAST;
+    COUNT(*) AS candidate_records
+FROM public.transaction_history
+WHERE created_date <
+      current_date - interval '12 months';
 
 
-22.8 Logical replication publications
-SELECT *
-FROM pg_publication;
-
-
-22.9 Published tables
-SELECT *
-FROM pg_publication_tables;
-
-
-22.10 Logical replication subscriptions
+The 12-month cutoff is an example, not an approved retention policy.
+25.8 Age-wise data distribution
 SELECT
-    subname,
-    subenabled,
-    subslotname,
-    subpublications
-FROM pg_subscription;
+    CASE
+        WHEN created_date IS NULL
+            THEN 'Unknown date'
+        WHEN created_date >=
+             current_date - interval '3 months'
+            THEN '0-3 months'
+        WHEN created_date >=
+             current_date - interval '6 months'
+            THEN '3-6 months'
+        WHEN created_date >=
+             current_date - interval '12 months'
+            THEN '6-12 months'
+        WHEN created_date >=
+             current_date - interval '24 months'
+            THEN '1-2 years'
+        ELSE 'Older than 2 years'
+    END AS data_age,
+    COUNT(*) AS records
+FROM public.transaction_history
+GROUP BY 1
+ORDER BY MIN(created_date) DESC NULLS LAST;
 
 
-22.11 Subscription worker status
-SELECT *
-FROM pg_stat_subscription;
+Example analysis:
+Historical data distribution
+Example table: transaction_history850 GB
 
 
-22.12 Replication conflicts
-SELECT *
-FROM pg_stat_database_conflicts;
 
 
-These queries do not necessarily expose Cloud SQL's underlying managed HA standby. Confirm managed HA separately in GCP.
+
+
+
+0–3 months
+
+150 GB
+
+
+3–6 months
+
+100 GB
+
+
+6–12 months
+
+150 GB
+
+
+1–2 years
+
+200 GB
+
+
+Older than 2 years
+
+250 GB
+
+
+Recent data400 GB
+
+Potential archive candidates450 GB
+
+
+Illustrative age-based storage estimates. Actual bytes cannot be determined precisely from row counts alone.
+25.9 Check foreign key dependencies before archival
+SELECT
+    conname,
+    conrelid::regclass AS child_table,
+    confrelid::regclass AS parent_table,
+    pg_get_constraintdef(oid) AS definition
+FROM pg_constraint
+WHERE contype = 'f'
+  AND (
+      conrelid =
+          'public.transaction_history'::regclass
+      OR
+      confrelid =
+          'public.transaction_history'::regclass
+  );
+
+
+25.10 Check indexes on retention columns
+SELECT
+    schemaname,
+    tablename,
+    indexname,
+    indexdef
+FROM pg_indexes
+WHERE schemaname = 'public'
+  AND tablename = 'transaction_history';
+
+
+25.11 Check whether a table is partitioned
+SELECT
+    c.oid::regclass AS table_name,
+    c.relkind,
+    c.relispartition,
+    pg_get_partkeydef(c.oid)
+        AS partition_key
+FROM pg_class c
+WHERE c.oid =
+      'public.transaction_history'::regclass;
+
+
+For large production tables, review execution plans before running exact historical counts. These queries can perform full table scans.
