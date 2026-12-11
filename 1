@@ -1,589 +1,455 @@
-13. Views, functions, procedures and other objects
-13.1 Views
+19. SQL performance discovery
+The following queries require pg_stat_statements to be installed, loaded and accessible.
+19.1 Check extension configuration
+SELECT extname, extversion
+FROM pg_extension
+WHERE extname = 'pg_stat_statements';
+
+
+SHOW shared_preload_libraries;
+
+
+SELECT name, setting
+FROM pg_settings
+WHERE name LIKE 'pg_stat_statements.%';
+
+
+19.2 Complete SQL performance statistics
 SELECT
-    schemaname,
-    viewname,
-    viewowner,
-    definition
-FROM pg_views
-WHERE schemaname NOT IN (
-    'pg_catalog',
-    'information_schema'
+    queryid,
+    calls,
+    total_exec_time,
+    mean_exec_time,
+    min_exec_time,
+    max_exec_time,
+    stddev_exec_time,
+    rows,
+    shared_blks_hit,
+    shared_blks_read,
+    shared_blks_dirtied,
+    shared_blks_written,
+    temp_blks_read,
+    temp_blks_written,
+    wal_records,
+    wal_fpi,
+    wal_bytes,
+    LEFT(query, 500) AS sql_text
+FROM pg_stat_statements
+WHERE dbid = (
+    SELECT oid
+    FROM pg_database
+    WHERE datname = current_database()
 )
-ORDER BY 1, 2;
+ORDER BY total_exec_time DESC
+LIMIT 100;
 
 
-13.2 Materialized views
+If the extension is installed in a different schema, qualify the view with that schema.
+19.3 Top SQL by total execution time
+SELECT
+    queryid,
+    calls,
+    ROUND(total_exec_time::numeric / 1000, 2)
+        AS total_seconds,
+    ROUND(mean_exec_time::numeric, 2)
+        AS avg_ms,
+    LEFT(query, 300) AS sql_text
+FROM pg_stat_statements
+ORDER BY total_exec_time DESC
+LIMIT 20;
+
+
+19.4 Top SQL by average execution time
+SELECT
+    queryid,
+    calls,
+    ROUND(mean_exec_time::numeric, 2)
+        AS avg_ms,
+    ROUND(max_exec_time::numeric, 2)
+        AS max_ms,
+    LEFT(query, 300) AS sql_text
+FROM pg_stat_statements
+WHERE calls >= 10
+ORDER BY mean_exec_time DESC
+LIMIT 20;
+
+
+19.5 Top SQL by execution frequency
+SELECT
+    queryid,
+    calls,
+    total_exec_time,
+    mean_exec_time,
+    LEFT(query, 300) AS sql_text
+FROM pg_stat_statements
+ORDER BY calls DESC
+LIMIT 20;
+
+
+19.6 Top SQL by block reads
+SELECT
+    queryid,
+    calls,
+    shared_blks_read,
+    shared_blks_hit,
+    ROUND(
+        shared_blks_read *
+        current_setting('block_size')::numeric /
+        1024^3, 2
+    ) AS blocks_read_gib,
+    LEFT(query, 300) AS sql_text
+FROM pg_stat_statements
+ORDER BY shared_blks_read DESC
+LIMIT 20;
+
+
+19.7 Top SQL by temporary writes
+SELECT
+    queryid,
+    calls,
+    temp_blks_read,
+    temp_blks_written,
+    pg_size_pretty(
+        temp_blks_written *
+        current_setting('block_size')::bigint
+    ) AS temp_written,
+    LEFT(query, 300) AS sql_text
+FROM pg_stat_statements
+WHERE temp_blks_written > 0
+ORDER BY temp_blks_written DESC
+LIMIT 20;
+
+
+19.8 Top SQL generating WAL
+SELECT
+    queryid,
+    calls,
+    wal_records,
+    wal_fpi,
+    pg_size_pretty(wal_bytes) AS wal_generated,
+    LEFT(query, 300) AS sql_text
+FROM pg_stat_statements
+WHERE wal_bytes > 0
+ORDER BY wal_bytes DESC
+LIMIT 20;
+
+
+19.9 SQL statistics reset information
+SELECT *
+FROM pg_stat_statements_info;
+
+
+19.10 SQL execution plan
+EXPLAIN (VERBOSE, COSTS, SETTINGS)
+SELECT *
+FROM public.orders
+WHERE order_id = 100;
+
+
+For approved testing:
+EXPLAIN (ANALYZE, BUFFERS, SETTINGS)
+SELECT *
+FROM public.orders
+WHERE order_id = 100;
+
+
+Important: EXPLAIN ANALYZE actually executes the statement. Do not use it indiscriminately against expensive production queries or DML statements.
+20. Table and index I/O discovery
+20.1 Table I/O statistics
 SELECT
     schemaname,
-    matviewname,
-    matviewowner,
-    hasindexes,
-    ispopulated,
-    definition
-FROM pg_matviews
-ORDER BY 1, 2;
+    relname,
+    heap_blks_read,
+    heap_blks_hit,
+    idx_blks_read,
+    idx_blks_hit,
+    toast_blks_read,
+    toast_blks_hit,
+    tidx_blks_read,
+    tidx_blks_hit
+FROM pg_statio_user_tables
+ORDER BY heap_blks_read DESC;
 
 
-13.3 Functions and procedures
-SELECT
-    n.nspname AS schema_name,
-    p.proname AS object_name,
-    CASE p.prokind
-        WHEN 'f' THEN 'FUNCTION'
-        WHEN 'p' THEN 'PROCEDURE'
-        WHEN 'a' THEN 'AGGREGATE'
-        WHEN 'w' THEN 'WINDOW FUNCTION'
-    END AS object_type,
-    pg_get_userbyid(p.proowner) AS owner,
-    l.lanname AS language,
-    pg_get_function_identity_arguments(
-        p.oid
-    ) AS arguments,
-    p.prosecdef AS security_definer
-FROM pg_proc p
-JOIN pg_namespace n
-    ON n.oid = p.pronamespace
-JOIN pg_language l
-    ON l.oid = p.prolang
-WHERE n.nspname NOT IN (
-    'pg_catalog',
-    'information_schema'
-)
-ORDER BY 1, 2;
-
-
-13.4 Triggers
-SELECT
-    tgrelid::regclass AS table_name,
-    tgname AS trigger_name,
-    tgenabled AS enabled_status,
-    pg_get_triggerdef(oid) AS definition
-FROM pg_trigger
-WHERE NOT tgisinternal
-ORDER BY table_name, trigger_name;
-
-
-13.5 Sequences
+20.2 Index I/O statistics
 SELECT
     schemaname,
-    sequencename,
-    sequenceowner,
-    data_type,
-    start_value,
-    min_value,
-    max_value,
-    increment_by,
-    cycle,
-    cache_size,
-    last_value
-FROM pg_sequences
-ORDER BY 1, 2;
+    relname,
+    indexrelname,
+    idx_blks_read,
+    idx_blks_hit,
+    ROUND(
+        100.0 * idx_blks_hit /
+        NULLIF(idx_blks_hit + idx_blks_read, 0),
+        2
+    ) AS index_cache_hit_pct
+FROM pg_statio_user_indexes
+ORDER BY idx_blks_read DESC;
 
 
-13.6 Installed extensions
+20.3 Sequential scan statistics
 SELECT
-    e.extname,
-    e.extversion,
-    n.nspname AS schema_name,
-    pg_get_userbyid(e.extowner) AS owner
-FROM pg_extension e
-JOIN pg_namespace n
-    ON n.oid = e.extnamespace
-ORDER BY e.extname;
+    schemaname,
+    relname,
+    seq_scan,
+    seq_tup_read,
+    idx_scan,
+    idx_tup_fetch,
+    n_live_tup,
+    pg_size_pretty(
+        pg_total_relation_size(relid)
+    ) AS total_size
+FROM pg_stat_user_tables
+ORDER BY seq_tup_read DESC
+LIMIT 50;
 
 
-13.7 Available extensions
+20.4 PostgreSQL 16 and later I/O statistics
+SELECT *
+FROM pg_stat_io;
+
+
+This provides detailed I/O statistics categorized by backend type, object and context. Columns differ between PostgreSQL releases.
+20.5 Shared memory allocations
 SELECT
     name,
-    default_version,
-    installed_version,
-    comment
-FROM pg_available_extensions
+    size,
+    allocated_size,
+    pg_size_pretty(allocated_size)
+        AS allocated_memory
+FROM pg_shmem_allocations
+ORDER BY allocated_size DESC;
+
+
+20.6 Current backend memory contexts
+SELECT
+    name,
+    ident,
+    parent,
+    level,
+    total_bytes,
+    free_bytes,
+    used_bytes
+FROM pg_backend_memory_contexts
+ORDER BY total_bytes DESC;
+
+
+This reports memory contexts for your current backend, not the entire database instance.
+21. WAL and checkpoint discovery
+21.1 WAL configuration
+SELECT name, setting, unit
+FROM pg_settings
+WHERE name IN (
+    'wal_level',
+    'wal_buffers',
+    'wal_segment_size',
+    'wal_compression',
+    'wal_keep_size',
+    'max_wal_size',
+    'min_wal_size',
+    'max_slot_wal_keep_size',
+    'archive_mode',
+    'archive_timeout',
+    'synchronous_commit',
+    'track_wal_io_timing'
+)
 ORDER BY name;
 
 
-On GCP, availability does not necessarily mean you have permission to install an extension.
-14. Database security, users and roles
-14.1 Complete user and role inventory
+21.2 WAL generation statistics
 SELECT
-    rolname AS role_name,
-    rolcanlogin AS can_login,
-    rolsuper AS superuser,
-    rolinherit AS inherit_privileges,
-    rolcreatedb AS create_database,
-    rolcreaterole AS create_role,
-    rolreplication AS replication,
-    rolbypassrls AS bypass_rls,
-    rolconnlimit AS connection_limit,
-    rolvaliduntil AS password_expiration
-FROM pg_roles
-ORDER BY rolname;
-
-
-14.2 Login-enabled users
-SELECT
-    rolname AS username,
-    rolconnlimit,
-    rolvaliduntil
-FROM pg_roles
-WHERE rolcanlogin
-ORDER BY rolname;
-
-
-14.3 Expired passwords
-SELECT
-    rolname,
-    rolvaliduntil
-FROM pg_roles
-WHERE rolcanlogin
-  AND rolvaliduntil < now()
-ORDER BY rolvaliduntil;
-
-
-Password expiration does not necessarily prevent authentication through other mechanisms, such as IAM authentication.
-14.4 Role memberships
-SELECT
-    member.rolname AS member_name,
-    role.rolname AS granted_role,
-    grantor.rolname AS granted_by,
-    m.admin_option
-FROM pg_auth_members m
-JOIN pg_roles role
-    ON role.oid = m.roleid
-JOIN pg_roles member
-    ON member.oid = m.member
-JOIN pg_roles grantor
-    ON grantor.oid = m.grantor
-ORDER BY 1, 2;
-
-
-14.5 Table privileges
-SELECT
-    grantor,
-    grantee,
-    table_schema,
-    table_name,
-    privilege_type,
-    is_grantable
-FROM information_schema.table_privileges
-ORDER BY table_schema, table_name, grantee;
-
-
-Information schema privilege views are limited by the current user's visibility.
-14.6 Database access control
-SELECT
-    datname,
-    pg_get_userbyid(datdba) AS owner,
-    datacl AS access_control_list
-FROM pg_database
-ORDER BY datname;
-
-
-14.7 Schema access control
-SELECT
-    nspname AS schema_name,
-    pg_get_userbyid(nspowner) AS owner,
-    nspacl AS access_control_list
-FROM pg_namespace
-ORDER BY nspname;
-
-
-14.8 Default privileges
-SELECT
-    pg_get_userbyid(defaclrole) AS role_name,
-    defaclnamespace::regnamespace AS schema_name,
-    defaclobjtype AS object_type,
-    defaclacl AS default_privileges
-FROM pg_default_acl;
-
-
-14.9 Row-level security
-SELECT
-    schemaname,
-    tablename,
-    policyname,
-    permissive,
-    roles,
-    cmd,
-    qual,
-    with_check
-FROM pg_policies
-ORDER BY schemaname, tablename;
-
-
-14.10 SSL connections
-SELECT
-    a.pid,
-    a.datname,
-    a.usename,
-    a.application_name,
-    a.client_addr,
-    s.ssl,
-    s.version,
-    s.cipher,
-    s.bits
-FROM pg_stat_activity a
-JOIN pg_stat_ssl s
-    ON s.pid = a.pid
-WHERE a.backend_type = 'client backend'
-ORDER BY a.datname, a.usename;
-
-
-This reports SSL usage on PostgreSQL-visible connections, not necessarily every segment of a managed proxy connection.
-15. Session and connection discovery
-15.1 All database sessions
-SELECT
-    pid,
-    datname,
-    usename,
-    application_name,
-    client_addr,
-    client_port,
-    backend_type,
-    backend_start,
-    xact_start,
-    query_start,
-    state_change,
-    state,
-    wait_event_type,
-    wait_event,
-    query_id
-FROM pg_stat_activity
-ORDER BY backend_start;
-
-
-15.2 Connection utilization
-SELECT
-    COUNT(*) FILTER (
-        WHERE backend_type = 'client backend'
-    ) AS current_connections,
-    current_setting('max_connections')::int
-        AS max_connections,
-    ROUND(
-        COUNT(*) FILTER (
-            WHERE backend_type = 'client backend'
-        ) * 100.0 /
-        current_setting('max_connections')::int,
-        2
-    ) AS utilization_pct
-FROM pg_stat_activity;
-
-
-15.3 Connections by application and client
-SELECT
-    datname,
-    usename,
-    application_name,
-    client_addr,
-    COUNT(*) AS connections
-FROM pg_stat_activity
-WHERE backend_type = 'client backend'
-GROUP BY 1, 2, 3, 4
-ORDER BY connections DESC;
-
-
-15.4 Active sessions
-SELECT
-    pid,
-    datname,
-    usename,
-    application_name,
-    now() - query_start AS elapsed_time,
-    wait_event_type,
-    wait_event,
-    query_id,
-    LEFT(query, 500) AS sql_text
-FROM pg_stat_activity
-WHERE state = 'active'
-  AND pid <> pg_backend_pid()
-ORDER BY elapsed_time DESC;
-
-
-15.5 Idle sessions
-SELECT
-    pid,
-    datname,
-    usename,
-    application_name,
-    now() - state_change AS idle_duration
-FROM pg_stat_activity
-WHERE state = 'idle'
-ORDER BY idle_duration DESC;
-
-
-15.6 Idle-in-transaction sessions
-SELECT
-    pid,
-    datname,
-    usename,
-    application_name,
-    state,
-    now() - xact_start AS transaction_age,
-    now() - state_change AS idle_duration,
-    backend_xmin
-FROM pg_stat_activity
-WHERE state IN (
-    'idle in transaction',
-    'idle in transaction (aborted)'
-)
-ORDER BY transaction_age DESC;
-
-
-15.7 Long-running queries
-SELECT
-    pid,
-    datname,
-    usename,
-    application_name,
-    now() - query_start AS elapsed_time,
-    wait_event_type,
-    wait_event,
-    LEFT(query, 500) AS sql_text
-FROM pg_stat_activity
-WHERE state = 'active'
-  AND query_start < now() - interval '5 minutes'
-  AND pid <> pg_backend_pid()
-ORDER BY elapsed_time DESC;
-
-
-16. Transactions and locking discovery
-16.1 Long-running transactions
-SELECT
-    pid,
-    datname,
-    usename,
-    application_name,
-    state,
-    backend_xid,
-    backend_xmin,
-    now() - xact_start AS transaction_age,
-    wait_event_type,
-    wait_event
-FROM pg_stat_activity
-WHERE xact_start IS NOT NULL
-  AND pid <> pg_backend_pid()
-ORDER BY transaction_age DESC;
-
-
-16.2 Complete lock information
-SELECT
-    l.pid,
-    d.datname,
-    l.locktype,
-    l.relation,
-    l.page,
-    l.tuple,
-    l.transactionid,
-    l.mode,
-    l.granted,
-    l.waitstart,
-    a.usename,
-    a.application_name
-FROM pg_locks l
-LEFT JOIN pg_stat_activity a
-    ON a.pid = l.pid
-LEFT JOIN pg_database d
-    ON d.oid = l.database
-ORDER BY l.granted, l.pid;
-
-
-16.3 Blocking and blocked sessions
-SELECT
-    a.datname,
-    a.pid AS blocked_pid,
-    a.usename AS blocked_user,
-    p.pid AS blocking_pid,
-    b.usename AS blocking_user,
-    b.application_name AS blocking_application,
-    b.state AS blocking_state,
-    now() - a.query_start AS blocked_query_age,
-    now() - b.xact_start AS blocker_xact_age,
-    LEFT(a.query, 300) AS blocked_sql,
-    LEFT(b.query, 300) AS blocking_sql
-FROM pg_stat_activity a
-CROSS JOIN LATERAL
-    unnest(pg_blocking_pids(a.pid)) p(pid)
-LEFT JOIN pg_stat_activity b
-    ON b.pid = p.pid
-WHERE a.wait_event_type = 'Lock'
-ORDER BY blocked_query_age DESC;
-
-
-16.4 Lock wait duration
-SELECT
-    pid,
-    locktype,
-    mode,
-    waitstart,
-    now() - waitstart AS lock_wait_duration
-FROM pg_locks
-WHERE NOT granted
-ORDER BY waitstart;
-
-
-16.5 Deadlock statistics
-SELECT
-    datname,
-    deadlocks,
+    wal_records,
+    wal_fpi,
+    wal_bytes,
+    pg_size_pretty(wal_bytes)
+        AS wal_generated,
+    wal_buffers_full,
     stats_reset
-FROM pg_stat_database
-WHERE datname IS NOT NULL
-ORDER BY deadlocks DESC;
+FROM pg_stat_wal;
 
 
-16.6 Prepared transactions
+21.3 Current WAL position
+Execute on the primary:
 SELECT
-    transaction,
-    gid,
-    prepared,
-    owner,
-    database,
-    now() - prepared AS prepared_age
-FROM pg_prepared_xacts
-ORDER BY prepared;
+    pg_current_wal_lsn() AS current_lsn,
+    pg_current_wal_insert_lsn() AS insert_lsn,
+    pg_current_wal_flush_lsn() AS flush_lsn;
 
 
-Old prepared transactions can retain locks and prevent vacuum cleanup.
-17. Database performance discovery
-17.1 Complete database performance counters
+21.4 WAL directory utilization
+Where authorized:
+SELECT
+    COUNT(*) AS wal_files,
+    pg_size_pretty(SUM(size))
+        AS wal_directory_size
+FROM pg_ls_waldir();
+
+
+This function may be restricted on GCP.
+21.5 Archive statistics
 SELECT *
-FROM pg_stat_database
-WHERE datname IS NOT NULL;
+FROM pg_stat_archiver;
 
 
-17.2 Database transaction statistics
+Cloud SQL may manage WAL archiving through provider mechanisms that are not fully reflected in this view.
+21.6 Background writer statistics
+SELECT *
+FROM pg_stat_bgwriter;
+
+
+21.7 Checkpoint statistics
+PostgreSQL 14–16:
 SELECT
-    datname,
-    numbackends,
-    xact_commit,
-    xact_rollback,
-    xact_commit + xact_rollback
-        AS total_transactions,
-    ROUND(
-        100.0 * xact_rollback /
-        NULLIF(xact_commit + xact_rollback, 0),
-        2
-    ) AS rollback_pct,
+    checkpoints_timed,
+    checkpoints_req,
+    checkpoint_write_time,
+    checkpoint_sync_time,
+    buffers_checkpoint,
+    buffers_clean,
+    buffers_backend,
     stats_reset
-FROM pg_stat_database
-WHERE datname IS NOT NULL
-ORDER BY total_transactions DESC;
+FROM pg_stat_bgwriter;
 
 
-17.3 Database cache hit ratio
+PostgreSQL 17 and later:
+SELECT *
+FROM pg_stat_checkpointer;
+
+
+Frequent requested checkpoints, high checkpoint write times and WAL generation spikes should be correlated with storage performance and workload changes.
+22. Replication and high availability discovery
+22.1 Primary or standby identification
 SELECT
-    datname,
-    blks_read,
-    blks_hit,
-    ROUND(
-        100.0 * blks_hit /
-        NULLIF(blks_hit + blks_read, 0), 2
-    ) AS cache_hit_pct,
-    stats_reset
-FROM pg_stat_database
-WHERE datname IS NOT NULL
-ORDER BY cache_hit_pct NULLS LAST;
+    current_database(),
+    pg_is_in_recovery() AS is_standby;
 
 
-17.4 Database read and write timing
+22.2 Physical replication status
+Execute on the primary:
 SELECT
-    datname,
-    blks_read,
-    blks_hit,
-    blk_read_time AS read_time_ms,
-    blk_write_time AS write_time_ms,
-    stats_reset
-FROM pg_stat_database
-ORDER BY blk_read_time DESC;
+    pid,
+    application_name,
+    client_addr,
+    state,
+    sync_state,
+    sent_lsn,
+    write_lsn,
+    flush_lsn,
+    replay_lsn,
+    write_lag,
+    flush_lag,
+    replay_lag,
+    reply_time
+FROM pg_stat_replication;
 
 
-Check whether I/O timing is enabled:
-SHOW track_io_timing;
-
-
-17.5 Temporary file utilization
-SELECT
-    datname,
-    temp_files,
-    temp_bytes,
-    pg_size_pretty(temp_bytes) AS temp_size,
-    stats_reset
-FROM pg_stat_database
-WHERE datname IS NOT NULL
-ORDER BY temp_bytes DESC;
-
-
-17.6 Database session statistics
-SELECT
-    datname,
-    sessions,
-    session_time,
-    active_time,
-    idle_in_transaction_time,
-    sessions_abandoned,
-    sessions_fatal,
-    sessions_killed,
-    stats_reset
-FROM pg_stat_database
-WHERE datname IS NOT NULL;
-
-
-These counters are cumulative, not necessarily today's activity.
-18. Wait event discovery
-18.1 Current active wait events
-SELECT
-    wait_event_type,
-    wait_event,
-    COUNT(*) AS sessions
-FROM pg_stat_activity
-WHERE state = 'active'
-  AND pid <> pg_backend_pid()
-GROUP BY 1, 2
-ORDER BY sessions DESC;
-
-
-18.2 Wait events by database
-SELECT
-    datname,
-    wait_event_type,
-    wait_event,
-    COUNT(*) AS sessions
-FROM pg_stat_activity
-WHERE state = 'active'
-  AND pid <> pg_backend_pid()
-GROUP BY 1, 2, 3
-ORDER BY sessions DESC;
-
-
-18.3 Wait events by application
+22.3 Replication lag in bytes
+Execute on the primary:
 SELECT
     application_name,
-    wait_event_type,
-    wait_event,
-    COUNT(*) AS sessions
-FROM pg_stat_activity
-WHERE state = 'active'
-  AND pid <> pg_backend_pid()
-GROUP BY 1, 2, 3
-ORDER BY sessions DESC;
+    state,
+    sync_state,
+    pg_size_pretty(
+        pg_wal_lsn_diff(
+            pg_current_wal_lsn(),
+            replay_lsn
+        )
+    ) AS replay_lag_bytes
+FROM pg_stat_replication;
 
 
-Important PostgreSQL wait events
-Wait event	Investigation
-DataFileRead	Table/index reads and storage
-DataFileWrite	Dirty buffer writes
-DataFileExtend	Relation growth
-WALSync	Commit durability latency
-WALWrite	WAL writing
-transactionid	Transaction blocking
-relation	Relation-level locking
-tuple	Tuple locking
-BufferContent	Shared buffer contention
-BufferMapping	Buffer mapping contention
-ClientRead	Waiting for client input
-ClientWrite	Client consuming results slowly
-SyncRep	Synchronous replication
-NULL	No instrumented wait currently reported
+22.4 Standby receive and replay status
+Execute on a standby:
+SELECT
+    pg_last_wal_receive_lsn(),
+    pg_last_wal_replay_lsn(),
+    pg_last_xact_replay_timestamp(),
+    now() - pg_last_xact_replay_timestamp()
+        AS time_since_last_replayed_transaction;
 
-For historical wait analysis, use GCP Query Insights or implement periodic session sampling.
+
+Time since the last replayed transaction is not a reliable replication lag measurement when the primary is idle.
+22.5 WAL receiver information
+SELECT
+    pid,
+    status,
+    receive_start_lsn,
+    written_lsn,
+    flushed_lsn,
+    received_tli,
+    last_msg_send_time,
+    last_msg_receipt_time,
+    latest_end_lsn,
+    slot_name,
+    sender_host,
+    sender_port
+FROM pg_stat_wal_receiver;
+
+
+22.6 Replication slot inventory
+SELECT
+    slot_name,
+    plugin,
+    slot_type,
+    database,
+    active,
+    active_pid,
+    xmin,
+    catalog_xmin,
+    restart_lsn,
+    confirmed_flush_lsn,
+    wal_status,
+    safe_wal_size
+FROM pg_replication_slots;
+
+
+22.7 WAL retained by replication slots
+Execute on the primary:
+SELECT
+    slot_name,
+    slot_type,
+    active,
+    restart_lsn,
+    pg_size_pretty(
+        pg_wal_lsn_diff(
+            pg_current_wal_lsn(),
+            restart_lsn
+        )
+    ) AS retained_wal_estimate
+FROM pg_replication_slots
+ORDER BY pg_wal_lsn_diff(
+    pg_current_wal_lsn(),
+    restart_lsn
+) DESC NULLS LAST;
+
+
+22.8 Logical replication publications
+SELECT *
+FROM pg_publication;
+
+
+22.9 Published tables
+SELECT *
+FROM pg_publication_tables;
+
+
+22.10 Logical replication subscriptions
+SELECT
+    subname,
+    subenabled,
+    subslotname,
+    subpublications
+FROM pg_subscription;
+
+
+22.11 Subscription worker status
+SELECT *
+FROM pg_stat_subscription;
+
+
+22.12 Replication conflicts
+SELECT *
+FROM pg_stat_database_conflicts;
+
+
+These queries do not necessarily expose Cloud SQL's underlying managed HA standby. Confirm managed HA separately in GCP.
